@@ -7,6 +7,7 @@
 // gpugrad target).
 
 #include "NAM.h"
+#include "GpuGraph.h"
 #include "GpuMiniBatchTrainer.h"
 
 template <int Channels>
@@ -24,8 +25,8 @@ std::unique_ptr<MiniBatchTrainerT<float>> MakeA2GpuTrainer(ModelTrainer& trainer
 	const size_t windowSamples = trainer.GetTrainingSize() + trainer.GetReceptiveField();
 
 	// Device memory, in buffers the size of a window: the rechannel output, the layer outputs, each layer's activation
-	// (and pre-activation, for activations that need it), the head and the backward pass's buffers, with room for
-	// the scratch buffers
+	// (and pre-activation, for activations that need it), the head and the few buffers the backward pass shares, with
+	// room to spare
 	const size_t floatsPerWindow = ((3 * Model::NumLayers) + 8) * Channels * (windowSamples + 16);
 
 	return std::make_unique<gpugrad::GpuMiniBatchTrainerT<Model>>(std::move(model), trainer.GetMiniBatchSize(), windowSamples, floatsPerWindow, discreteOrAppleOnly);
