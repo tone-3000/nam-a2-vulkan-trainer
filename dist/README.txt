@@ -25,6 +25,7 @@ Some common options (run "nam-cpu-trainer --help" for all of them):
     --gpu                   Train on the GPU (in GPU builds), or stop with an error if there's no usable one
     --cpu                   Train on the CPU, even in GPU builds
     --gpu-check             Check the GPU against the CPU on made-up audio (no other options needed), and exit
+    --tune                  Time training on the CPU and the GPU, print a report, and use the faster from then on
     --benchmark             Time training on a generated signal (100 epochs, without --input or --output), writing no
                             model: for comparing speed between computers, GPU and CPU, or versions
 
@@ -55,13 +56,17 @@ zippering: how unevenly slowly fading notes die away, in dB (lower is smoother).
 GUI
 ---
 
-The Windows and Linux releases also have a GUI for the trainer: run NamTrainerGui (on Windows, NamTrainerGui.exe).
-It runs nam-cpu-trainer for you and shows the training's progress. It uses the nam-cpu-trainer next to it and the
-libraries in the gui folder, so keep the three together. It needs nothing else installed (it includes the .NET
+There is also a GUI for the trainer: run NamTrainerGui (on Windows, NamTrainerGui.exe). It runs nam-cpu-trainer for you
+and shows the training's progress. It uses the nam-cpu-trainer next to it and its own libraries (in the gui folder, or
+on a Mac the .dylib files next to it), so keep them together. It needs nothing else installed (it includes the .NET
 runtime).
 
+The Mac GUI is new, so please report how it works, at the address above.
+
 Its Benchmark button times training on a generated signal (nam-cpu-trainer's --benchmark) with the chosen model size,
-epochs and "Train on" setting, without needing capture files, and writes no model.
+epochs and "Train on" setting, without needing capture files, and writes no model. Its Tune button (nam-cpu-trainer's
+--tune) finds out whether the CPU or the GPU is faster for each model size, which "Train on: Auto" then uses.
+Train suggests running it first if it hasn't been.
 
 
 GPU training
@@ -80,14 +85,18 @@ differ. If they don't match, or the GPU fails, training says why and uses the CP
 error). "nam-cpu-trainer --gpu-check" runs the check on its own: if GPU training doesn't work, please include its output
 in a bug report. GPU training on Macs is new, so its output is welcome there either way.
 
+"nam-cpu-trainer --tune" times training on the CPU and the GPU, and saves which is faster for each model size. Training
+without --gpu or --cpu then uses that. Run it again after changing the GPU, its driver or the trainer's version. It
+prints a report, which is the best thing to include in a question about speed.
+
 
 Requirements
 ------------
 
   - Windows and Linux x64: a CPU with AVX2 (x86-64-v3).
   - Mac: Apple Silicon (arm64) only. macOS may need you to allow the program to run, since it isn't notarized: in a
-    terminal, "xattr -dr com.apple.quarantine nam-cpu-trainer" on the extracted folder covers the trainer and the
-    MoltenVK library (libMoltenVK.dylib) that GPU training uses.
+    terminal, "xattr -dr com.apple.quarantine nam-cpu-trainer" on the extracted folder covers the trainer, the GUI
+    and their libraries (.dylib files). The GUI uses .NET 10, which supports macOS 15 and later.
 
 
 License

@@ -29,6 +29,7 @@
 #include "TrainingStop.h"
 #include "CommandLine.h"
 #include "TrainerConfig.h"
+#include "Tuning.h"
 
 using namespace NeuralAudio;
 using namespace cpugrad;
@@ -95,6 +96,13 @@ struct IROptions
 {
 	size_t Taps = 0;	// 0 for none
 	float LearningRateScale = 1;
+};
+
+// --patience: stop training a model once its validation ESR hasn't improved for this many epochs
+struct PatienceOptions
+{
+	std::string Text;	// as given ("50", or "5%" of the epochs), for the metadata. Empty for none.
+	size_t Epochs = 0;	// 0 for none
 };
 
 // The training and validation sections of the capture, as given (for the metadata) and parsed
@@ -166,7 +174,7 @@ static nlohmann::ordered_json IRInfo(const IROptions& ir)
 // Trains one model and returns its .nam JSON, or nothing if training failed. Training starts from initSource's model if
 // given, otherwise from random weights.
 template <typename ModelTrainer>
-std::optional<TrainedModel> TrainNAM(ModelTrainer& trainer, const CaptureSource& source, size_t maxEpochs, float learningRate, float learningRateDecay, size_t numChannels, std::optional<float> inputNoiseDb, std::mt19937 noiseRand, const LossSpec& lossSpec, unsigned int seed, const InitSource* initSource, const IROptions& ir, const DataSections& sections)
+std::optional<TrainedModel> TrainNAM(ModelTrainer& trainer, const CaptureSource& source, size_t maxEpochs, float learningRate, float learningRateDecay, size_t numChannels, std::optional<float> inputNoiseDb, std::mt19937 noiseRand, const LossSpec& lossSpec, unsigned int seed, const InitSource* initSource, const IROptions& ir, const PatienceOptions& patience, const DataSections& sections)
 {
 	using ModelType = typename std::remove_reference_t<decltype(trainer.GetModel())>::A2;
 
@@ -260,11 +268,33 @@ std::optional<TrainedModel> TrainNAM(ModelTrainer& trainer, const CaptureSource&
 
 	std::vector<Clock::time_point> epochEnds;
 
+	// Once --patience stops training, an epoch that had already started (the GPU validates one epoch while training the
+	// next) is still reported, and may even be the best: so the message names no epoch, and is printed once
+	bool patienceStopped = false;
+
 	trainer.SetEpochCallback([&](size_t epoch, double loss)
 	{
 		epochEnds.push_back(Clock::now());
 
-		return StopEpochCallback(epoch, loss);
+		if (!StopEpochCallback(epoch, loss))
+			return false;
+
+		if (patienceStopped)
+			return false;
+
+		// --patience: only this model stops, so any remaining model sizes still train
+		const size_t epochsSinceBest = (epoch + 1) - trainer.GetBestEpoch();
+
+		if ((patience.Epochs > 0) && (epochsSinceBest >= patience.Epochs))
+		{
+			std::cout << std::endl << "No improvement in " << epochsSinceBest << " epochs (--patience " << patience.Text << "): stopping, keeping the best epoch." << std::endl;
+
+			patienceStopped = true;
+
+			return false;
+		}
+
+		return true;
 	});
 
 	const Clock::time_point trainingStart = Clock::now();
@@ -350,7 +380,21 @@ std::optional<TrainedModel> TrainNAM(ModelTrainer& trainer, const CaptureSource&
 		trainerInfo["init"] = initSource->Name;
 
 	trainerInfo["threads"] = trainer.GetNumThreads();
-	trainerInfo["epochs"] = { { "requested", trainer.GetMaxEpochs() }, { "completed", trainer.GetEpochsCompleted() }, { "best", trainer.GetBestEpoch() } };
+	nlohmann::ordered_json epochsInfo = { { "requested", trainer.GetMaxEpochs() } };
+
+	// As given: a number of epochs, or a percentage string
+	if (patience.Epochs > 0)
+	{
+		if (patience.Text.ends_with('%'))
+			epochsInfo["patience"] = patience.Text;
+		else
+			epochsInfo["patience"] = patience.Epochs;
+	}
+
+	epochsInfo["completed"] = trainer.GetEpochsCompleted();
+	epochsInfo["best"] = trainer.GetBestEpoch();
+
+	trainerInfo["epochs"] = epochsInfo;
 	trainerInfo["validation_esr"] = bestLoss;
 
 	if (ir.Taps > 0)
@@ -367,7 +411,7 @@ std::optional<TrainedModel> TrainNAM(ModelTrainer& trainer, const CaptureSource&
 }
 
 // Keeps the compiler happy
-std::optional<TrainedModel> TrainNAM(std::nullptr_t& trainer, const CaptureSource& source, size_t maxEpochs, float learningRate, float learningRateDecay, size_t numChannels, std::optional<float> inputNoiseDb, std::mt19937 noiseRand, const LossSpec& lossSpec, unsigned int seed, const InitSource* initSource, const IROptions& ir, const DataSections& sections)
+std::optional<TrainedModel> TrainNAM(std::nullptr_t& trainer, const CaptureSource& source, size_t maxEpochs, float learningRate, float learningRateDecay, size_t numChannels, std::optional<float> inputNoiseDb, std::mt19937 noiseRand, const LossSpec& lossSpec, unsigned int seed, const InitSource* initSource, const IROptions& ir, const PatienceOptions& patience, const DataSections& sections)
 {
 	(void)trainer;
 	(void)sections;
@@ -382,6 +426,7 @@ std::optional<TrainedModel> TrainNAM(std::nullptr_t& trainer, const CaptureSourc
 	(void)seed;
 	(void)initSource;
 	(void)ir;
+	(void)patience;
 
 	return std::nullopt;
 }
@@ -449,9 +494,11 @@ enum class TrainOn
 
 // Off the CPU, the mini-batches train on the GPU (the CPU threads still do validation). Throws std::runtime_error if
 // there's no GPU to use. Training first checks the GPU against the CPU (see ModelTrainerT::SetMiniBatchTrainer()): if
-// that fails, auto mode trains on the CPU instead, and GPU mode throws MiniBatchTrainerError from TrainModel().
+// that fails, auto mode trains on the CPU instead, and GPU mode throws MiniBatchTrainerError from TrainModel(). tuned is
+// --tune's result for this size, if there is one: auto mode then uses any kind of GPU, since it was found to be faster.
 template <int Channels>
-static A2IRTrainer<Channels> MakeTrainer(ActivationType activationType, size_t numThreads, std::mt19937& rand, const IROptions& ir, TrainOn trainOn)
+static A2IRTrainer<Channels> MakeTrainer(ActivationType activationType, size_t numThreads, std::mt19937& rand, const IROptions& ir, TrainOn trainOn,
+	const TunedSize* tuned = nullptr)
 {
 	A2IRTrainer<Channels> trainer(numThreads, rand, [&] { return std::make_unique<A2IRBackpropT<A2Model<Channels>>>(activationType, ir.Taps, ir.LearningRateScale); });
 
@@ -460,8 +507,16 @@ static A2IRTrainer<Channels> MakeTrainer(ActivationType activationType, size_t n
 #ifdef NCT_GPU
 		const bool autoMode = (trainOn == TrainOn::Auto);
 
-		trainer.SetMiniBatchTrainer(MakeA2GpuTrainer<Channels>(trainer, activationType, autoMode), autoMode);
+		auto gpuTrainer = MakeA2GpuTrainer<Channels>(trainer, activationType, autoMode && !tuned);
+
+		// The environment variable, for comparing, comes first
+		if (tuned && !std::getenv("CPUGRAD_GPU_UNIFORM_WEIGHTS"))
+			gpuTrainer->SetUniformWeights(tuned->UniformWeights);
+
+		trainer.SetMiniBatchTrainer(std::move(gpuTrainer), autoMode);
 #else
+		(void)tuned;
+
 		throw std::runtime_error("this build of nam-cpu-trainer has no GPU support (build it with the Vulkan SDK installed)");
 #endif
 	}
@@ -469,22 +524,22 @@ static A2IRTrainer<Channels> MakeTrainer(ActivationType activationType, size_t n
 	return trainer;
 }
 
-A2Types GetTrainer(size_t numChannels, ActivationType activationType, size_t numThreads, std::mt19937& rand, const IROptions& ir, TrainOn trainOn)
+A2Types GetTrainer(size_t numChannels, ActivationType activationType, size_t numThreads, std::mt19937& rand, const IROptions& ir, TrainOn trainOn, const TunedSize* tuned = nullptr)
 {
 	switch (numChannels)
 	{
 		case 1:
-			return MakeTrainer<1>(activationType, numThreads, rand, ir, trainOn);
+			return MakeTrainer<1>(activationType, numThreads, rand, ir, trainOn, tuned);
 		case 2:
-			return MakeTrainer<2>(activationType, numThreads, rand, ir, trainOn);
+			return MakeTrainer<2>(activationType, numThreads, rand, ir, trainOn, tuned);
 		case 3:
-			return MakeTrainer<3>(activationType, numThreads, rand, ir, trainOn);
+			return MakeTrainer<3>(activationType, numThreads, rand, ir, trainOn, tuned);
 		case 4:
-			return MakeTrainer<4>(activationType, numThreads, rand, ir, trainOn);
+			return MakeTrainer<4>(activationType, numThreads, rand, ir, trainOn, tuned);
 		case 8:
-			return MakeTrainer<8>(activationType, numThreads, rand, ir, trainOn);
+			return MakeTrainer<8>(activationType, numThreads, rand, ir, trainOn, tuned);
 		case 16:
-			return MakeTrainer<16>(activationType, numThreads, rand, ir, trainOn);
+			return MakeTrainer<16>(activationType, numThreads, rand, ir, trainOn, tuned);
 	}
 
 	return nullptr;
@@ -587,6 +642,40 @@ static int RunGpuCheck()
 }
 #endif
 
+// Parses --patience: a number of epochs, or a percentage of maxEpochs ("5%", rounded up, and at least 1 epoch). Throws
+// std::invalid_argument with a readable message.
+static PatienceOptions ParsePatience(const std::string& text, size_t maxEpochs)
+{
+	PatienceOptions patience;
+	patience.Text = TrimSpaces(text);
+
+	const bool percent = !patience.Text.empty() && (patience.Text.back() == '%');
+	const std::string number(TrimSpaces(percent ? patience.Text.substr(0, patience.Text.size() - 1) : patience.Text));
+
+	char* parseEnd = nullptr;
+
+	if (percent)
+	{
+		const double value = number.empty() ? 0 : std::strtod(number.c_str(), &parseEnd);
+
+		if (number.empty() || (*parseEnd != 0) || !(value > 0) || !(value <= 100))
+			throw std::invalid_argument("\"" + text + "\" should be a percentage of the epochs, greater than 0% and at most 100%");
+
+		patience.Epochs = std::max<size_t>(1, (size_t)std::ceil((value / 100) * (double)maxEpochs));
+
+		return patience;
+	}
+
+	const unsigned long value = number.empty() ? 0 : std::strtoul(number.c_str(), &parseEnd, 10);
+
+	if (number.empty() || (*parseEnd != 0) || (value < 1) || (number[0] == '-'))
+		throw std::invalid_argument("\"" + text + "\" should be a number of epochs (at least 1), or a percentage of them like \"5%\"");
+
+	patience.Epochs = (size_t)value;
+
+	return patience;
+}
+
 // Parses --channels: one channel count, or a comma-separated list for a packed model. Returned smallest first.
 // Throws std::invalid_argument with a readable message.
 static std::vector<size_t> ParseChannels(const std::string& text)
@@ -642,6 +731,299 @@ static ActivationType ParseActivation(const std::string& text)
 		return ActivationType::FastTanh;
 
 	throw std::invalid_argument("\"" + text + "\" isn't supported (supported: leakyrelu and fasttanh)");
+}
+
+// The threads training uses: --threads, or one for each physical core
+static size_t EffectiveThreads(size_t numThreads)
+{
+	return (numThreads > 0) ? numThreads : ThreadAffinityManager::GetPhysicalCores().size();
+}
+
+static TuningSystem GetTuningSystem(size_t numThreads)
+{
+	TuningSystem system;
+
+	system.Version = NCT_VERSION_STRING;
+	system.Build = BuildDescription();
+	system.Cpu = CpuName();
+	system.Threads = EffectiveThreads(numThreads);
+
+	return system;
+}
+
+#ifdef NCT_GPU
+// --tune's saved results, if there are any and they were measured on this system (with the same GPU, driver, threads
+// and version of this program)
+static std::optional<Tuning> LoadCurrentTuning(size_t numThreads)
+{
+	std::optional<Tuning> tuning = LoadTuning();
+
+	if (!tuning)
+		return std::nullopt;
+
+	TuningSystem system = GetTuningSystem(numThreads);
+
+	try
+	{
+		const gpugrad::GpuDevice device;
+
+		system.Gpu = device.GetInfo().Name;
+		system.GpuDriver = device.GetInfo().Driver;
+	}
+	catch (const std::exception&)
+	{
+		return std::nullopt;
+	}
+
+	if (system == tuning->System)
+		return tuning;
+
+	std::cout << "Ignoring the saved --tune results: they're for a different GPU, driver, CPU, thread count or version (run --tune again to update them)" << std::endl;
+
+	return std::nullopt;
+}
+#endif
+
+// --tune's data: the first part of the benchmark signal to train on, and a standard capture's validation section
+struct TuneData
+{
+	// Enough segments for a few different mini-batches, at any model size's receptive field
+	static constexpr size_t TrainFrames = 80 * 8192;
+
+	std::vector<float> Signal = BenchmarkSignal();
+
+	const float* Validation() const
+	{
+		return Signal.data() + Signal.size() - NamValidationFrames;
+	}
+};
+
+// How long each of --tune's timings runs, in seconds
+static constexpr double TuneSeconds = 0.75;
+
+// Uniform weights are only chosen if they're faster by more than the timings vary
+static constexpr double TuneMinGain = 0.02;
+
+static void PrintTuneTime(const std::string& name, double stepMs, double validationMs, double epochSeconds)
+{
+	std::cout << std::format("  {:<22} {:8.2f} ms a step, {:7.1f} ms to validate, about {:.3f} s an epoch", name, stepMs, validationMs, epochSeconds) << std::endl;
+}
+
+// --tune for one model size: prints its times on the CPU and (with useGpu) the GPU, and returns the fastest way to train it
+template <int Channels>
+static TunedSize TuneSize(const TuneData& data, size_t numThreads, bool useGpu)
+{
+	std::cout << std::endl << Channels << " channels" << std::endl;
+
+	std::mt19937 rand(123);
+
+	A2IRTrainer<Channels> trainer = MakeTrainer<Channels>(ActivationType::LeakyReLU, numThreads, rand, IROptions(), TrainOn::Cpu);
+
+	trainer.SetLoss(ParseLossSpec(DefaultLossSpec));
+
+	// An epoch of a standard capture
+	const size_t epochFrames = NamStandardInputFrames - NamTrainStartFrames - NamValidationFrames;
+	const size_t epochBatches = TrainingData(epochFrames, trainer.GetTrainingSize(), trainer.GetReceptiveField()).Batches().size();
+	const double epochSteps = std::ceil((double)epochBatches / (double)trainer.GetMiniBatchSize());
+
+	const float* signal = data.Signal.data();
+
+	const double cpuStepMs = trainer.TimeMiniBatches(signal, signal, TuneData::TrainFrames, true, TuneSeconds);
+	const double cpuValidationMs = trainer.TimeValidation(data.Validation(), data.Validation(), NamValidationFrames, trainer.GetNumThreads());
+	const double cpuEpoch = ((cpuStepMs * epochSteps) + cpuValidationMs) / 1000;
+
+	PrintTuneTime("CPU", cpuStepMs, cpuValidationMs, cpuEpoch);
+
+	TunedSize result;
+
+#ifdef NCT_GPU
+	if (!useGpu)
+		return result;
+
+	try
+	{
+		auto ownedGpuTrainer = MakeA2GpuTrainer<Channels>(trainer, ActivationType::LeakyReLU, false);
+		A2GpuTrainer<Channels>& gpuTrainer = *ownedGpuTrainer;
+
+		trainer.SetMiniBatchTrainer(std::move(ownedGpuTrainer));
+
+		// Without uniform weights, then with them
+		double stepMs[2] = { std::numeric_limits<double>::max(), std::numeric_limits<double>::max() };
+		std::string checks;
+
+		for (int uniform = 0; uniform < 2; uniform++)
+		{
+			gpuTrainer.SetUniformWeights(uniform != 0);
+
+			const MiniBatchCheck check = trainer.CheckMiniBatchTrainer(signal, signal, TuneData::TrainFrames);
+
+			checks += std::format("{}{:.2g} / {:.2g}", (uniform ? ", with uniform weights " : ""), check.ModelDifference, check.LossDifference);
+
+			if (!check.Passed())
+			{
+				std::cout << "  The GPU doesn't match the CPU: " << check.Problem() << std::endl;
+
+				return result;
+			}
+		}
+
+		// Twice each, in turn, so a passing slowdown doesn't decide it
+		for (int round = 0; round < 2; round++)
+		{
+			for (int uniform = 0; uniform < 2; uniform++)
+			{
+				gpuTrainer.SetUniformWeights(uniform != 0);
+
+				stepMs[uniform] = std::min(stepMs[uniform], trainer.TimeMiniBatches(signal, signal, TuneData::TrainFrames, false, TuneSeconds / 2));
+			}
+		}
+
+		// The threads but one validate each epoch while the next one trains (with only one thread, it does so in between)
+		const bool overlapped = (trainer.GetNumThreads() > 1);
+		const double gpuValidationMs = overlapped ? trainer.TimeValidation(data.Validation(), data.Validation(), NamValidationFrames, trainer.GetNumThreads() - 1) : cpuValidationMs;
+
+		double epochs[2];
+
+		for (int uniform = 0; uniform < 2; uniform++)
+		{
+			const double trainMs = stepMs[uniform] * epochSteps;
+
+			epochs[uniform] = (overlapped ? std::max(trainMs, gpuValidationMs) : (trainMs + gpuValidationMs)) / 1000;
+
+			PrintTuneTime(uniform ? "GPU, uniform weights" : "GPU", stepMs[uniform], gpuValidationMs, epochs[uniform]);
+		}
+
+		std::cout << "  GPU and CPU gradients differ by " << checks << " (MSE / default loss)" << std::endl;
+
+		// What each kernel takes in a step. (Each waits for the one before, so they add up to more than a real step.)
+		std::map<std::string, double> kernels[2];
+
+		for (int uniform = 0; uniform < 2; uniform++)
+		{
+			gpuTrainer.SetUniformWeights(uniform != 0);
+			gpuTrainer.SetKernelTiming(true);
+
+			trainer.TimeMiniBatches(signal, signal, TuneData::TrainFrames, false, 0);
+
+			// One "reduce_partials" runs in every step
+			const auto& times = gpuTrainer.GetKernelTimes();
+			const auto steps = times.find("reduce_partials");
+
+			if (steps != times.end())
+			{
+				for (const auto& [kernel, time] : times)
+					kernels[uniform][kernel] = time.microseconds / (double)steps->second.count;
+			}
+
+			gpuTrainer.SetKernelTiming(false);
+		}
+
+		if (!kernels[0].empty())
+		{
+			std::cout << "  GPU kernels, microseconds a step (without / with uniform weights):" << std::endl;
+
+			for (const auto& [kernel, microseconds] : kernels[0])
+				std::cout << std::format("    {:<20} {:8.0f} / {:.0f}", kernel, microseconds, kernels[1][kernel]) << std::endl;
+		}
+
+		result.UniformWeights = (stepMs[1] < stepMs[0] * (1 - TuneMinGain));
+		result.UseGpu = (epochs[result.UniformWeights ? 1 : 0] < cpuEpoch);
+
+		std::cout << "  Fastest: " << (result.UseGpu ? (result.UniformWeights ? "GPU, uniform weights" : "GPU") : "CPU") << std::endl;
+	}
+	catch (const std::exception& e)
+	{
+		std::cout << "  The GPU failed: " << e.what() << std::endl;
+
+		return TunedSize();
+	}
+#else
+	(void)useGpu;
+#endif
+
+	return result;
+}
+
+static TunedSize TuneSize(size_t numChannels, const TuneData& data, size_t numThreads, bool useGpu)
+{
+	switch (numChannels)
+	{
+		case 1:
+			return TuneSize<1>(data, numThreads, useGpu);
+		case 2:
+			return TuneSize<2>(data, numThreads, useGpu);
+		case 3:
+			return TuneSize<3>(data, numThreads, useGpu);
+		case 4:
+			return TuneSize<4>(data, numThreads, useGpu);
+		case 8:
+			return TuneSize<8>(data, numThreads, useGpu);
+		case 16:
+			return TuneSize<16>(data, numThreads, useGpu);
+	}
+
+	throw std::invalid_argument(std::to_string(numChannels) + " channels isn't supported");
+}
+
+// --tune: times each model size on the CPU and the GPU, prints a report (with nothing in it that identifies the user, so
+// it can be shared), and saves the fastest choices for auto mode. Returns the exit code.
+static int RunTune(const std::vector<size_t>& channelSizes, size_t numThreads)
+{
+	Tuning tuning;
+	tuning.System = GetTuningSystem(numThreads);
+
+	std::cout << std::endl << "=== nam-cpu-trainer tuning report ===" << std::endl << std::endl;
+	std::cout << "Version: " << tuning.System.Version << " (" << tuning.System.Build << ")" << std::endl;
+	std::cout << "System: " << SystemDescription() << std::endl;
+	std::cout << "CPU: " << tuning.System.Cpu << ", training on " << tuning.System.Threads << " threads (" << ThreadAffinityManager::GetPhysicalCores().size() << " cores, " <<
+		std::thread::hardware_concurrency() << " hardware threads)" << std::endl;
+
+	bool useGpu = false;
+
+#ifdef NCT_GPU
+	try
+	{
+		const gpugrad::GpuDevice device;
+		const gpugrad::GpuDeviceInfo& info = device.GetInfo();
+
+		tuning.System.Gpu = info.Name;
+		tuning.System.GpuDriver = info.Driver;
+
+		std::cout << "GPU: " << info.Name << " (" << info.Type << std::format(", {:.1f} GB)", (double)info.MemoryBytes / (1 << 30)) << std::endl;
+		std::cout << "GPU driver: " << info.Driver << ", Vulkan " << info.VulkanVersion << std::endl;
+		std::cout << "GPU limits: subgroups of " << info.SubgroupSize << ", uniform buffers of " << info.MaxUniformBytes << " bytes, aligned to " << info.UniformOffsetAlignment << std::endl;
+
+		useGpu = true;
+	}
+	catch (const std::exception& e)
+	{
+		std::cout << "GPU: none to use (" << e.what() << ")" << std::endl;
+	}
+#else
+	std::cout << "GPU: not supported by this build" << std::endl;
+#endif
+
+	const TuneData data;
+
+	for (size_t numChannels : channelSizes)
+		tuning.Sizes[numChannels] = TuneSize(numChannels, data, numThreads, useGpu);
+
+	std::cout << std::endl << "=== end of report ===" << std::endl << std::endl;
+
+	// Sizes tuned earlier on the same system stay
+	if (std::optional<Tuning> earlier = LoadTuning(); earlier && (earlier->System == tuning.System))
+		tuning.Sizes.insert(earlier->Sizes.begin(), earlier->Sizes.end());
+
+	if (!SaveTuning(tuning))
+	{
+		std::cerr << "Couldn't save the results to " << PathToUtf8(TuningPath()) << std::endl;
+
+		return 1;
+	}
+
+	std::cout << "Saved to " << PathToUtf8(TuningPath()) << ". Training without --gpu or --cpu now uses " << (useGpu ? "the fastest for each model size." : "the CPU.") << std::endl;
+
+	return 0;
 }
 
 // An option's value: from the command line if it's given there, otherwise from the --config file if that sets it,
@@ -705,6 +1087,11 @@ int main(int argc, char* argv[])
 		.metavar("<maxEpochs>")
 		.help(WrapHelp("Maximum number of epochs to train for", "[default: 1000]"))
 		.scan<'i', int>();
+
+	program.add_argument("--patience")
+		.nargs(1)
+		.metavar("<epochs|percent%>")
+		.help(WrapHelp("Stop training a model once its validation ESR hasn't improved for this many epochs, keeping the best epoch. A number of epochs (\"50\"), or a percentage of --epochs (\"5%\", rounded up). Validation ESR is noisy from one epoch to the next, so a short patience can stop a model that is still improving. A packed model's sizes each stop on their own (off by default)"));
 
 	program.add_argument("--train-section")
 		.default_value(std::string(NamTrainSection))
@@ -785,6 +1172,10 @@ int main(int argc, char* argv[])
 		.flag()
 		.help(WrapHelp("Check the GPU against the CPU on made-up audio (no other options needed), print the results and timings, and exit. The exit code is 0 if the GPU matches the CPU"));
 
+	program.add_argument("--tune")
+		.flag()
+		.help(WrapHelp("Time training on the CPU and the GPU (no other options needed), print a report, and save which is faster for each model size. Later training without --gpu or --cpu uses that. Tunes 3, 8 and 16 channels unless --channels is given; --threads is used too, and other options are ignored. The report is also useful to send with a question about speed. Run it again after changing the GPU, its driver or this program's version"));
+
 	program.add_argument("--benchmark")
 		.flag()
 		.help(WrapHelp("Train on a generated signal instead of a capture (without -i and -o), and write no model: for comparing training speed between computers, the GPU and the CPU, or versions. The signal is as long as NAM's standard input file, so epochs take as long as with a standard capture, and the model learns to copy it. It trains for 100 epochs unless --epochs is given, and the other options work as for training. Prints each model size's time"));
@@ -833,6 +1224,30 @@ int main(int argc, char* argv[])
 		std::cerr << program;
 
 		return 1;
+	}
+
+	// --tune needs none of the options training requires
+	if (program.get<bool>("--tune"))
+	{
+		const int tuneThreads = program.is_used("--threads") ? program.get<int>("--threads") : 0;
+
+		if ((tuneThreads < 0) || ((size_t)tuneThreads > ThreadAffinityManager::GetPhysicalCores().size()))
+		{
+			std::cerr << std::endl << "Invalid --threads: " << tuneThreads << " should be from 1 to the number of physical cores" << std::endl;
+
+			return 1;
+		}
+
+		try
+		{
+			return RunTune(program.is_used("--channels") ? ParseChannels(program.get("--channels")) : std::vector<size_t>{ 3, 8, 16 }, (size_t)tuneThreads);
+		}
+		catch (const std::invalid_argument& e)
+		{
+			std::cerr << std::endl << "Invalid --channels: " << e.what() << std::endl;
+
+			return 1;
+		}
 	}
 
 	// The capture's files, or (--benchmark) none
@@ -953,7 +1368,16 @@ int main(int argc, char* argv[])
 		return 1;
 	}
 
-	size_t numThreads = (size_t)OptionalValue<int>(program, "--threads", config.Threads).value_or(0);
+	const int threadsOption = OptionalValue<int>(program, "--threads", config.Threads).value_or(0);
+
+	if (threadsOption < 0)
+	{
+		std::cerr << std::endl << "Invalid " << optionName("--threads", "threads") << ": " << threadsOption << " should be 1 or more" << std::endl;
+
+		return 1;
+	}
+
+	size_t numThreads = (size_t)threadsOption;
 
 	if (program.get<bool>("--gpu") && program.get<bool>("--cpu"))
 	{
@@ -979,6 +1403,22 @@ int main(int argc, char* argv[])
 	// more than comparing speeds needs
 	if (source.Benchmark && !program.is_used("--epochs") && !config.Epochs)
 		maxEpochs = 100;
+
+	PatienceOptions patience;
+
+	if (const std::optional<std::string> patienceText = OptionalValue<std::string>(program, "--patience", config.Patience))
+	{
+		try
+		{
+			patience = ParsePatience(*patienceText, maxEpochs);
+		}
+		catch (const std::invalid_argument& e)
+		{
+			std::cerr << std::endl << "Invalid " << optionName("--patience", "epochs.patience") << ": " << e.what() << std::endl;
+
+			return 1;
+		}
+	}
 
 	const float learningRate = OptionValue<float>(program, "--lr", config.LearningRate);
 
@@ -1151,6 +1591,9 @@ int main(int argc, char* argv[])
 	std::cout << "Loss: " << FormatLossSpec(lossSpec) << std::endl;
 	std::cout << "Random seed: " << seed << std::endl;
 
+	if (patience.Epochs > 0)
+		std::cout << "Patience: " << patience.Epochs << " epochs" << (patience.Text.ends_with('%') ? " (" + patience.Text + " of " + std::to_string(maxEpochs) + ")" : "") << " without a new best validation ESR" << std::endl;
+
 	if (initSource)
 		std::cout << "Initial weights: " << initSource->Name << std::endl;
 
@@ -1168,6 +1611,13 @@ int main(int argc, char* argv[])
 
 	StartStopHandling();
 
+	std::optional<Tuning> tuning;
+
+#ifdef NCT_GPU
+	if (trainOn != TrainOn::Cpu)
+		tuning = LoadCurrentTuning(numThreads);
+#endif
+
 	// Smallest first: it trains fastest, so a capture that isn't converging shows up soonest
 	std::vector<TrainedModel> models;
 
@@ -1181,11 +1631,24 @@ int main(int argc, char* argv[])
 		// Each size starts from the same seed, so its model is the same as training that size on its own
 		std::mt19937 rand(seed);
 
+		// --tune's result for this size, if any: in auto mode, it chooses between the CPU and the GPU
+		const TunedSize* tuned = (tuning && tuning->Sizes.contains(numChannels)) ? &tuning->Sizes.at(numChannels) : nullptr;
+
+		TrainOn sizeTrainOn = trainOn;
+
+		if (tuned && (trainOn == TrainOn::Auto))
+		{
+			std::cout << "Training on the " << (tuned->UseGpu ? "GPU" : "CPU") << ": --tune found it faster for " << numChannels << " channels" << std::endl;
+
+			if (!tuned->UseGpu)
+				sizeTrainOn = TrainOn::Cpu;
+		}
+
 		A2Types modelTrainerObj;
 
 		try
 		{
-			modelTrainerObj = GetTrainer(numChannels, activationType, numThreads, rand, ir, trainOn);
+			modelTrainerObj = GetTrainer(numChannels, activationType, numThreads, rand, ir, sizeTrainOn, tuned);
 		}
 		catch (const std::runtime_error& e)
 		{
@@ -1200,6 +1663,7 @@ int main(int argc, char* argv[])
 
 			// The CPU from now on, for any remaining sizes too, from the same start as the failed attempt
 			trainOn = TrainOn::Cpu;
+			sizeTrainOn = TrainOn::Cpu;
 
 			rand.seed(seed);
 
@@ -1213,12 +1677,12 @@ int main(int argc, char* argv[])
 
 		std::visit([&](auto& modelTrainer)
 		{
-			model = TrainNAM(modelTrainer, source, maxEpochs, learningRate, learningRateDecay, numChannels, inputNoiseDb, noiseRand, lossSpec, seed, initSource ? &*initSource : nullptr, ir, sections);
+			model = TrainNAM(modelTrainer, source, maxEpochs, learningRate, learningRateDecay, numChannels, inputNoiseDb, noiseRand, lossSpec, seed, initSource ? &*initSource : nullptr, ir, patience, sections);
 
 			// A GPU that failed its check against the CPU isn't tried again for the remaining sizes
 			if constexpr (!std::is_same_v<std::decay_t<decltype(modelTrainer)>, std::nullptr_t>)
 			{
-				if ((trainOn == TrainOn::Auto) && !modelTrainer.HasMiniBatchTrainer())
+				if ((sizeTrainOn == TrainOn::Auto) && !modelTrainer.HasMiniBatchTrainer())
 					trainOn = TrainOn::Cpu;
 			}
 
