@@ -226,11 +226,6 @@ public:
 		return a2.GetReceptiveField() + (impulseResponse ? impulseResponse->GetReceptiveField() : 0);
 	}
 
-	size_t GetMaxScratchBufferSize(size_t inputBufferSize) override
-	{
-		return a2.GetMaxScratchBufferSize(inputBufferSize + (impulseResponse ? impulseResponse->GetReceptiveField() : 0));
-	}
-
 	size_t GetNumWeights() override
 	{
 		return a2.GetNumWeights() + (impulseResponse ? impulseResponse->GetNumWeights() : 0);
