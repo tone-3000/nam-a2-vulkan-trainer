@@ -57,10 +57,10 @@ Usage: nam-cpu-trainer [--help] [--version] [--input <input.wav>] [--output <out
                        [--train-section <start:end>] [--validation-section <start:end>]
                        [--delay <samples|auto>] [--rand <randomSeed>] [--input-noise <dBFS>]
                        [--loss <lossSpec>] [--lr <learningRate>] [--lr-decay <decay>]
-                       [--init <model.nam>] [--activation <name>] [--ir <taps>]
-                       [--ir-lr-scale <scale>] [--gpu] [--cpu] [--gpu-check] [--tune]
-                       [--tuning-file <tuning.json>] [--benchmark] [--stop-file <path>]
-                       [--metadata <key=value>]...
+                       [--weight-decay <decay>] [--init <model.nam>] [--activation <name>]
+                       [--ir <taps>] [--ir-lr-scale <scale>] [--gpu] [--cpu] [--gpu-check] [--tune]
+                       [--tuning-file <tuning.json>] [--benchmark] [--epoch-json]
+                       [--stop-file <path>] [--metadata <key=value>]...
 
 Optional arguments:
   -h, --help                        shows help message and exits
@@ -123,6 +123,8 @@ Optional arguments:
   --lr-decay <decay>                Factor the learning rate is multiplied by after each epoch,
                                     greater than 0 and at most 1 (1 keeps it constant)
                                       [default: 0.993]
+  --weight-decay <decay>            L2 weight decay, as PyTorch Adam's weight_decay: this times
+                                    each weight is added to its gradient [default: 0]
   --init <model.nam>                Start training from this model's weights instead of random
                                     ones. It must be an A2 model with the same channel count and
                                     activation (from a packed model, the submodel with that
@@ -167,6 +169,11 @@ Optional arguments:
                                     copy it. It trains for 100 epochs unless --epochs is given,
                                     and the other options work as for training. Prints each model
                                     size's time
+  --epoch-json                      Also print each epoch as a line of JSON after its usual line,
+                                    for a program that follows training: channels, epoch, seconds,
+                                    lr, loss (the training loss on the validation data),
+                                    loss_terms (each of its terms, before its weight),
+                                    validation_esr and best (the best epoch so far)
   --stop-file <path>                Stop training after the epoch in which this file appears, as
                                     with ctrl-c (keeping the best epoch so far, and writing the
                                     model). The file is removed when it's used, and must not exist
@@ -199,6 +206,12 @@ If an epoch has a new low ESR, you will see a "*" at the end of the line. This m
 To end training early while still producing a model, hit "Ctrl-C". This will stop training after the current epoch ends, keeping the best epoch so far. When training a packed model, any remaining model sizes are skipped, and the models trained so far are written: a packed model if there are two or more, otherwise a single model. Hitting "Ctrl-C" again before training has stopped will immediately abort training - but will **not** create a model.
 
 When there's no console to press Ctrl-C in (for example, a run started in the background or by a script), give a stop file with `--stop-file <path>`. Creating that file stops training after the current epoch, the same way as Ctrl-C. The file is removed when it's used, and must not exist when training starts.
+
+A program that follows training can ask for each epoch as a line of JSON with `--epoch-json`. The line comes after the epoch's usual one, and has what that shows plus each term of the training loss on its own (before its weight):
+
+```
+{"channels":3,"epoch":2,"seconds":0.09,"lr":0.003972,"loss":0.00046866,"loss_terms":{"MSE":0.00038829,"MR-STFT":0.16073616},"validation_esr":0.01655274,"best":true}
+```
 
 To stop automatically once training stops improving, give `--patience`: a number of epochs (`--patience 50`), or a percentage of `--epochs` (`--patience 5%`, rounded up). Training a model stops when its validation ESR hasn't had a new best for that many epochs, and the best epoch is kept, as with Ctrl-C. Unlike Ctrl-C, a packed model's remaining sizes still train, each with its own patience. Validation ESR can jump a lot from one epoch to the next, so a short patience can stop a model that is still improving. It suits long runs best. The patience is saved in the model's metadata, with the epochs.
 
@@ -420,7 +433,7 @@ The file is laid out like the `nam_cpu_trainer` metadata section, so a section c
   "epochs": { "requested": 1000, "patience": "5%" },
   "ir": { "taps": 256, "lr_scale": 0.25 },
   "input_noise_dbfs": -75,
-  "optimizer": { "lr": 0.004, "lr_decay": 0.993 },
+  "optimizer": { "lr": 0.004, "lr_decay": 0.993, "weight_decay": 0 },
   "data": { "train": { "section": "13:" }, "validation": { "section": "-9:" }, "delay": { "setting": "auto" } }
 }
 ```
@@ -436,7 +449,7 @@ The file is laid out like the `nam_cpu_trainer` metadata section, so a section c
 | `epochs` | `--epochs`: `{ "requested": n }`, or just the number. `--patience` is `patience` in the object: a number of epochs, or a percentage string like `"5%"` |
 | `ir` | `--ir` (`taps`) and `--ir-lr-scale` (`lr_scale`). `--ir` on the command line replaces the file's `lr_scale` too, since that is for the file's own length |
 | `input_noise_dbfs` | `--input-noise` |
-| `optimizer` | `--lr` (`lr`) and `--lr-decay` (`lr_decay`) |
+| `optimizer` | `--lr` (`lr`), `--lr-decay` (`lr_decay`) and `--weight-decay` (`weight_decay`) |
 | `data` | `--train-section` (`train.section`), `--validation-section` (`validation.section`) and `--delay` (`delay.setting`: a number of samples or `"auto"`, which here trains on files without the blips as they are) |
 
 `channels` and `activation` aren't in the metadata section: a model's channel count and activation are in its model configuration. A packed model's section has `channels`, but only the settings the sizes share (no epochs, optimizer or input noise), so for a packed model use one size's section, or add the settings to it.

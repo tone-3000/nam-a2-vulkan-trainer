@@ -1,0 +1,81 @@
+# SPDX-FileCopyrightText: 2026 TONE3000
+# SPDX-License-Identifier: GPL-3.0-only
+
+name: TONE3000 build
+
+# The trainer as TONE3000's training image runs it: the Linux command line program with GPU training, built on
+# Ubuntu 22.04 (the image's) rather than the 24.04 of the main release. Pushing a t3k-* tag builds it and publishes
+# it as that tag's release, with its SHA-256 for the image to check the download against.
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - 't3k-*'
+
+env:
+  VULKAN_SDK_VERSION: 1.4.370.0
+  ARCHIVE_NAME: nam-a2-vulkan-trainer-${{ github.ref_name }}-linux-x64v3.tgz
+
+jobs:
+  build:
+    name: Build Linux x64 (Ubuntu 22.04)
+    runs-on: ubuntu-latest
+    container: ubuntu:22.04
+    steps:
+    # Ubuntu 22.04 has neither the GCC 13 and CMake 3.24 the trainer needs, nor glslc (taken from the Vulkan SDK)
+    - name: Install build tools
+      run: |
+        export DEBIAN_FRONTEND=noninteractive
+        apt-get update
+        apt-get install -y --no-install-recommends ca-certificates curl git gpg-agent libvulkan-dev make python3-pip software-properties-common xz-utils
+        add-apt-repository -y ppa:ubuntu-toolchain-r/test
+        apt-get install -y --no-install-recommends g++-13
+        python3 -m pip install --no-cache-dir "cmake>=3.24,<5"
+        curl -fsSL "https://sdk.lunarg.com/sdk/download/${VULKAN_SDK_VERSION}/linux/vulkansdk-linux-x86_64-${VULKAN_SDK_VERSION}.tar.xz" \
+          | tar -xJ -C /usr/local/bin --strip-components=3 --wildcards '*/x86_64/bin/glslc'
+
+    - uses: actions/checkout@v4
+      with:
+        submodules: recursive
+
+    # libstdc++ is linked statically, since the image doesn't have GCC 13's
+    - name: Build
+      run: |
+        cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER=gcc-13 -DCMAKE_CXX_COMPILER=g++-13 \
+          -DTARGET_ARCH=x86-64-v3 -DCPUGRAD_GPU=ON -DCMAKE_EXE_LINKER_FLAGS="-static-libstdc++ -static-libgcc"
+        cmake --build build --target nam-cpu-trainer -j "$(nproc)"
+
+    # Extracts to a nam-cpu-trainer folder
+    - name: Add archive
+      run: |
+        mkdir -p stage/nam-cpu-trainer
+        cp build/nam-cpu-trainer LICENSE THIRD-PARTY-NOTICES.txt stage/nam-cpu-trainer/
+        chmod +x stage/nam-cpu-trainer/nam-cpu-trainer
+        tar -czf "$ARCHIVE_NAME" --owner=0 --group=0 -C stage nam-cpu-trainer
+        sha256sum "$ARCHIVE_NAME" | tee "$ARCHIVE_NAME.sha256"
+
+    - uses: actions/upload-artifact@v4
+      with:
+        name: linux-x64v3
+        path: |
+          ${{ env.ARCHIVE_NAME }}
+          ${{ env.ARCHIVE_NAME }}.sha256
+
+  release:
+    name: Publish release
+    if: startsWith(github.ref, 'refs/tags/')
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+    - uses: actions/download-artifact@v4
+      with:
+        name: linux-x64v3
+
+    - name: Create release
+      env:
+        GH_TOKEN: ${{ github.token }}
+      run: |
+        gh release create "$GITHUB_REF_NAME" "$ARCHIVE_NAME" "$ARCHIVE_NAME.sha256" --repo "$GITHUB_REPOSITORY" \
+          --title "$GITHUB_REF_NAME" --notes "The Linux GPU trainer for TONE3000's training image (see TONE3000.md), built from this tag."
