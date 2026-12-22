@@ -187,7 +187,7 @@ static nlohmann::ordered_json IRInfo(const IROptions& ir)
 // Trains one model and returns its .nam JSON, or nothing if training failed. Training starts from initSource's model if
 // given, otherwise from random weights.
 template <typename ModelTrainer>
-std::optional<TrainedModel> TrainNAM(ModelTrainer& trainer, const CaptureSource& source, size_t maxEpochs, float learningRate, float learningRateDecay, float weightDecay, size_t numChannels, std::optional<float> inputNoiseDb, std::mt19937 noiseRand, const LossSpec& lossSpec, unsigned int seed, const InitSource* initSource, const IROptions& ir, const PatienceOptions& patience, const DataSections& sections)
+std::optional<TrainedModel> TrainNAM(ModelTrainer& trainer, const CaptureSource& source, size_t maxEpochs, float learningRate, float learningRateDecay, float weightDecay, size_t numChannels, std::optional<float> inputNoiseDb, std::mt19937 noiseRand, const LossSpec& lossSpec, unsigned int seed, const InitSource* initSource, const IROptions& ir, const PatienceOptions& patience, const DataSections& sections, bool epochJson)
 {
 	using ModelType = typename std::remove_reference_t<decltype(trainer.GetModel())>::A2;
 
@@ -314,6 +314,23 @@ std::optional<TrainedModel> TrainNAM(ModelTrainer& trainer, const CaptureSource&
 		return true;
 	});
 
+	// --epoch-json: each epoch as a line of JSON too, after its usual line
+	if (epochJson)
+	{
+		trainer.SetEpochReportCallback([&](const auto& report)
+		{
+			nlohmann::ordered_json line = { { "channels", numChannels }, { "epoch", report.Epoch + 1 }, { "seconds", report.Seconds }, { "lr", FloatForJson(report.LearningRate) }, { "loss", report.TrainingLoss } };
+
+			for (const LossTermValue& term : report.TrainingLossTerms)
+				line["loss_terms"][term.Name] = term.Value;
+
+			line["validation_esr"] = report.EvalLoss;
+			line["best"] = report.IsBest;
+
+			std::cout << line.dump() << std::endl;
+		});
+	}
+
 	const Clock::time_point trainingStart = Clock::now();
 
 	try
@@ -432,7 +449,7 @@ std::optional<TrainedModel> TrainNAM(ModelTrainer& trainer, const CaptureSource&
 }
 
 // Keeps the compiler happy
-std::optional<TrainedModel> TrainNAM(std::nullptr_t& trainer, const CaptureSource& source, size_t maxEpochs, float learningRate, float learningRateDecay, float weightDecay, size_t numChannels, std::optional<float> inputNoiseDb, std::mt19937 noiseRand, const LossSpec& lossSpec, unsigned int seed, const InitSource* initSource, const IROptions& ir, const PatienceOptions& patience, const DataSections& sections)
+std::optional<TrainedModel> TrainNAM(std::nullptr_t& trainer, const CaptureSource& source, size_t maxEpochs, float learningRate, float learningRateDecay, float weightDecay, size_t numChannels, std::optional<float> inputNoiseDb, std::mt19937 noiseRand, const LossSpec& lossSpec, unsigned int seed, const InitSource* initSource, const IROptions& ir, const PatienceOptions& patience, const DataSections& sections, bool epochJson)
 {
 	(void)trainer;
 	(void)sections;
@@ -449,6 +466,7 @@ std::optional<TrainedModel> TrainNAM(std::nullptr_t& trainer, const CaptureSourc
 	(void)initSource;
 	(void)ir;
 	(void)patience;
+	(void)epochJson;
 
 	return std::nullopt;
 }
@@ -1312,6 +1330,10 @@ int main(int argc, char* argv[])
 		.flag()
 		.help(WrapHelp("Train on a generated signal instead of a capture (without -i and -o), and write no model: for comparing training speed between computers, the GPU and the CPU, or versions. The signal is as long as NAM's standard input file, so epochs take as long as with a standard capture, and the model learns to copy it. It trains for 100 epochs unless --epochs is given, and the other options work as for training. Prints each model size's time"));
 
+	program.add_argument("--epoch-json")
+		.flag()
+		.help(WrapHelp("Also print each epoch as a line of JSON after its usual line, for a program that follows training: channels, epoch, seconds, lr, loss (the training loss on the validation data), loss_terms (each of its terms, before its weight), validation_esr and best (the best epoch so far)"));
+
 	program.add_argument("--stop-file")
 		.nargs(1)
 		.metavar("<path>")
@@ -1745,6 +1767,8 @@ int main(int argc, char* argv[])
 		}
 	}
 
+	const bool epochJson = program.get<bool>("--epoch-json");
+
 	const bool packed = (channelSizes.size() > 1);
 
 	std::string channelList;
@@ -1850,7 +1874,7 @@ int main(int argc, char* argv[])
 
 		std::visit([&](auto& modelTrainer)
 		{
-			model = TrainNAM(modelTrainer, source, maxEpochs, learningRate, learningRateDecay, weightDecay, numChannels, inputNoiseDb, noiseRand, lossSpec, seed, initSource ? &*initSource : nullptr, ir, patience, sections);
+			model = TrainNAM(modelTrainer, source, maxEpochs, learningRate, learningRateDecay, weightDecay, numChannels, inputNoiseDb, noiseRand, lossSpec, seed, initSource ? &*initSource : nullptr, ir, patience, sections, epochJson);
 
 			// A GPU that failed its check against the CPU isn't tried again for the remaining sizes
 			if constexpr (!std::is_same_v<std::decay_t<decltype(modelTrainer)>, std::nullptr_t>)
