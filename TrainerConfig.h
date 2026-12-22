@@ -38,6 +38,7 @@ struct TrainerConfig
 	std::optional<float> InputNoiseDb;
 	std::optional<float> LearningRate;
 	std::optional<float> LearningRateDecay;
+	std::optional<float> WeightDecay;
 	std::optional<std::string> TrainSection;	// as a --train-section "start:end"
 	std::optional<std::string> ValidationSection;
 	std::optional<std::string> Delay;	// as a --delay value: a number of samples, or "auto"
@@ -226,13 +227,16 @@ inline TrainerConfig LoadTrainerConfig(const std::filesystem::path& path)
 	{
 		const nlohmann::json& optimizer = Object(json.at("optimizer"), "optimizer");
 
-		CheckKeys(optimizer, "optimizer.", { "lr", "lr_decay", "segment", "mini_batch" });
+		CheckKeys(optimizer, "optimizer.", { "lr", "lr_decay", "weight_decay", "segment", "mini_batch" });
 
 		if (optimizer.contains("lr"))
 			config.LearningRate = Number(optimizer.at("lr"), "optimizer.lr");
 
 		if (optimizer.contains("lr_decay"))
 			config.LearningRateDecay = Number(optimizer.at("lr_decay"), "optimizer.lr_decay");
+
+		if (optimizer.contains("weight_decay"))
+			config.WeightDecay = Number(optimizer.at("weight_decay"), "optimizer.weight_decay");
 	}
 
 	// The data sections: { "train": { "section": "13:" }, "validation": { "section": "-9:" },
