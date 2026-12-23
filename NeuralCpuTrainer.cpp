@@ -508,7 +508,7 @@ enum class TrainOn
 	Gpu		// the GPU, whatever kind it is, or an error
 };
 
-// Off the CPU, the mini-batches train on the GPU (the CPU threads still do validation). Throws std::runtime_error if
+// Off the CPU, the mini-batches train on the GPU (the CPU threads still do validation, except with --gpu-validation). Throws std::runtime_error if
 // there's no GPU to use. Training first checks the GPU against the CPU (see ModelTrainerT::SetMiniBatchTrainer()): if
 // that fails, auto mode trains on the CPU instead, and GPU mode throws MiniBatchTrainerError from TrainModel(). tuned is
 // --tune's result for this size, if there is one: auto mode then uses any kind of GPU, since it was found to be faster.
@@ -1276,11 +1276,15 @@ int main(int argc, char* argv[])
 
 	program.add_argument("--gpu")
 		.flag()
-		.help(WrapHelp("Train on the GPU (Vulkan), in GPU builds, or stop with an error if that isn't possible. Validation still runs on the CPU threads. Not with --ir yet. Without --gpu or --cpu, GPU builds train on a discrete GPU or an Apple GPU if there is one, and otherwise on the CPU"));
+		.help(WrapHelp("Train on the GPU (Vulkan), in GPU builds, or stop with an error if that isn't possible. Validation still runs on the CPU threads (but see --gpu-validation). Not with --ir yet. Without --gpu or --cpu, GPU builds train on a discrete GPU or an Apple GPU if there is one, and otherwise on the CPU"));
 
 	program.add_argument("--cpu")
 		.flag()
 		.help(WrapHelp("Train on the CPU, even in GPU builds"));
+
+	program.add_argument("--gpu-validation")
+		.flag()
+		.help(WrapHelp("When training on the GPU, also run the model on the validation section there after each epoch. For a fast GPU with a slow CPU, or few threads, where training waits for the CPU to validate. Otherwise the CPU validates while the next epoch trains, and this gains nothing. The losses are still worked out on the CPU threads, and differ only by rounding"));
 
 	program.add_argument("--gpu-check")
 		.flag()
@@ -1828,6 +1832,9 @@ int main(int argc, char* argv[])
 
 		std::visit([&](auto& modelTrainer)
 		{
+			if constexpr (!std::is_same_v<std::decay_t<decltype(modelTrainer)>, std::nullptr_t>)
+				modelTrainer.SetValidateOnMiniBatchTrainer(program.get<bool>("--gpu-validation"));
+
 			model = TrainNAM(modelTrainer, source, maxEpochs, learningRate, learningRateDecay, numChannels, inputNoiseDb, noiseRand, lossSpec, seed, initSource ? &*initSource : nullptr, ir, patience, sections);
 
 			// A GPU that failed its check against the CPU isn't tried again for the remaining sizes
