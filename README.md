@@ -44,7 +44,7 @@ If you build nam-cpu-trainer yourself, the compiler makes a big difference to CP
 | Visual Studio 2026 (MSVC 14.52) | about the same | about the same |
 | Visual Studio 2022 (MSVC 14.44) | **about 2x** | **about 1.5x** |
 
-The compiler doesn't change how fast the GPU itself runs, but validation is done on the CPU even when training on the GPU. With a fast GPU and a slow CPU build, training can end up waiting for validation.
+The compiler doesn't change how fast the GPU itself runs, but validation is done on the CPU even when training on the GPU. With a fast GPU and a slow CPU build, training can end up waiting for validation: `--gpu-validation` helps then (see [GPU training](#gpu-training)).
 
 The Windows and Linux release downloads are already built with clang. To see which compiler a build used, run `nam-cpu-trainer --tune`: it's on the `Version` line of the report. See [Building from source](#building-from-source) for how to build with clang.
 
@@ -58,9 +58,9 @@ Usage: nam-cpu-trainer [--help] [--version] [--input <input.wav>] [--output <out
                        [--delay <samples|auto>] [--rand <randomSeed>] [--input-noise <dBFS>]
                        [--loss <lossSpec>] [--lr <learningRate>] [--lr-decay <decay>]
                        [--init <model.nam>] [--activation <name>] [--ir <taps>]
-                       [--ir-lr-scale <scale>] [--gpu] [--cpu] [--gpu-check] [--tune]
-                       [--tuning-file <tuning.json>] [--benchmark] [--stop-file <path>]
-                       [--metadata <key=value>]...
+                       [--ir-lr-scale <scale>] [--gpu] [--cpu] [--gpu-validation] [--gpu-check]
+                       [--tune] [--tuning-file <tuning.json>] [--benchmark]
+                       [--stop-file <path>] [--metadata <key=value>]...
 
 Optional arguments:
   -h, --help                        shows help message and exits
@@ -140,10 +140,16 @@ Optional arguments:
                                     --lr (by default sqrt(16 / taps), so 0.25 for 256 taps)
   --gpu                             Train on the GPU (Vulkan), in GPU builds, or stop with an
                                     error if that isn't possible. Validation still runs on the CPU
-                                    threads. Not with --ir yet. Without --gpu or --cpu, GPU builds
-                                    train on a discrete GPU or an Apple GPU if there is one, and
-                                    otherwise on the CPU
+                                    threads (but see --gpu-validation). Not with --ir yet. Without
+                                    --gpu or --cpu, GPU builds train on a discrete GPU or an Apple
+                                    GPU if there is one, and otherwise on the CPU
   --cpu                             Train on the CPU, even in GPU builds
+  --gpu-validation                  When training on the GPU, also run the model on the validation
+                                    section there after each epoch. For a fast GPU with a slow CPU,
+                                    or few threads, where training waits for the CPU to validate.
+                                    Otherwise the CPU validates while the next epoch trains, and
+                                    this gains nothing. The losses are still worked out on the CPU
+                                    threads, and differ only by rounding
   --gpu-check                       Check the GPU against the CPU on made-up audio (no other
                                     options needed), print the results and timings, and exit. The
                                     exit code is 0 if the GPU matches the CPU
@@ -237,7 +243,9 @@ It prints a report with the trainer's version and compiler, the CPU, the GPU and
 
 On a Mac, GPU training runs on [MoltenVK](https://github.com/KhronosGroup/MoltenVK), which translates Vulkan to Metal. The Mac download uses the `libMoltenVK.dylib` next to the trainer first, then an installed Vulkan loader or MoltenVK (from LunarG's Vulkan SDK or Homebrew). Setting `GPUGRAD_VULKAN_LIBRARY` to a library's path uses that one instead (on any system), for example another Vulkan driver. GPU training on Macs is new. It has been tested on an M3 Max, an M4 Pro and an M5. On some Macs the CPU is faster for the larger models, so it's worth running `--tune`.
 
-The mini-batches train on the GPU, while the CPU threads still run validation after each epoch. The default loss (MSE and MR-STFT) and MSE alone run entirely on the GPU. Other losses (such as `esr`, or MR-STFT with `sc`) are computed on the CPU between the GPU's steps, which works, but is slower.
+The mini-batches train on the GPU, while the CPU threads still run validation after each epoch. They do it while the next epoch trains, so it usually costs no time. If the GPU is so fast, or the CPU so slow (or `--threads` so low), that training waits for it, give `--gpu-validation`: the GPU then also runs the model on the validation section, and the CPU threads only work out the losses from its output. The first epoch's lines show whether it's worth it: it is if `Verify` is longer than `Train`, and always with `--threads 1`, where the CPU can't validate in the background. The losses differ from the CPU's only by rounding.
+
+The default loss (MSE and MR-STFT) and MSE alone run entirely on the GPU. Other losses (such as `esr`, or MR-STFT with `sc`) are computed on the CPU between the GPU's steps, which works, but is slower.
 
 For the MR-STFT loss, the target's spectra are computed once at the start, on the CPU, and kept in GPU memory: about 0.9 GB for the standard input file. If the GPU doesn't have room for them, a message says so and the loss is computed on the CPU instead.
 
